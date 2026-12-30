@@ -1061,10 +1061,26 @@ static int ac108_set_clock(int y_start_n_stop, struct snd_pcm_substream *substre
 static int ac108_prepare(struct snd_pcm_substream *substream,
 					struct snd_soc_dai *dai)
 {
+	struct ac10x_priv *ac10x = snd_soc_codec_get_drvdata(dai->codec);
+	u8 r;
+
 	dev_dbg(dai->dev, "%s() stream=%s\n",
 		__func__,
 		snd_pcm_stream_str(substream));
-	
+
+	/*
+	 * disable global clock if lrck disabled
+	 *
+	 * Not in trigger(START): the machine trigger has already queued the
+	 * work that starts the clocks by then, and this would turn them off
+	 * again if the work ran between the read and the write.
+	 */
+	ac10x_read(I2S_CTRL, &r, ac10x->i2cmap[_MASTER_INDEX]);
+	if ((r & (0x01 << BCLK_IOEN)) && (r & (0x01 << LRCK_IOEN)) == 0) {
+		/* disable global clock */
+		ac108_multi_update_bits(I2S_CTRL, 0x1 << TXEN | 0x1 << GEN, 0x0 << TXEN | 0x0 << GEN, ac10x);
+	}
+
 	return 0;
 }
 
@@ -1074,10 +1090,9 @@ static int ac108_trigger(struct snd_pcm_substream *substream, int cmd,
 	struct snd_soc_codec *codec = dai->codec;
 	struct ac10x_priv *ac10x = snd_soc_codec_get_drvdata(codec);
 	int ret = 0;
-	u8 r;
 
 	/*
-	 * Assert process context: the START case does sleeping regmap-I2C.
+	 * Assert process context: ac101_trigger() does sleeping regmap-I2C.
 	 * dai_link is nonatomic so this runs in process context; might_sleep()
 	 * turns any future atomic-context regression into a loud warning
 	 * instead of a silent sleep-in-atomic panic.
@@ -1093,19 +1108,7 @@ static int ac108_trigger(struct snd_pcm_substream *substream, int cmd,
 	case SNDRV_PCM_TRIGGER_START:
 	case SNDRV_PCM_TRIGGER_RESUME:
 	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
-		/*
-		 * No spin_lock: ac10x_read()/ac108_multi_update_bits() are sleeping
-		 * I2C and MUST run in process context. nonatomic .trigger is serialised
-		 * by the PCM action mutex; the old spin_lock_irqsave() only created an
-		 * illegal sleep-in-atomic window.
-		 */
-		/* disable global clock if lrck disabled */
-		ac10x_read(I2S_CTRL, &r, ac10x->i2cmap[_MASTER_INDEX]);
-		if ((r & (0x01 << BCLK_IOEN)) && (r & (0x01 << LRCK_IOEN)) == 0) {
-			/* disable global clock */
-			ac108_multi_update_bits(I2S_CTRL, 0x1 << TXEN | 0x1 << GEN, 0x0 << TXEN | 0x0 << GEN, ac10x);
-		}
-
+		/* the global clock check is in ac108_prepare() */
 		/* delayed clock starting, move to machine trigger() */
 		break;
 	case SNDRV_PCM_TRIGGER_STOP:
